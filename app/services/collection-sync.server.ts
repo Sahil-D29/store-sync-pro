@@ -18,6 +18,7 @@ import {
 import { syncProduct } from "./product-sync.server";
 import type { SyncRuleWithRelations } from "./product-sync.server";
 import { syncProductExtras } from "./product-extras.server";
+import { reconcileAppPricingUsage } from "./app-pricing-usage.server";
 
 /**
  * Collection Mapping is self-contained — it doesn't depend on the SyncRule
@@ -1204,6 +1205,16 @@ async function linkExistingProductByHandle(
       lastSyncedAt: new Date(),
     },
   });
+
+  const sourceStore = await prisma.connectedStore.findUnique({
+    where: { id: sourceStoreId },
+    select: { shopDomain: true, ownerShop: true },
+  });
+  if (sourceStore) {
+    await reconcileAppPricingUsage(
+      sourceStore.ownerShop || sourceStore.shopDomain
+    );
+  }
 
   return { success: true, linked: true, destGid: destProduct.id };
 }

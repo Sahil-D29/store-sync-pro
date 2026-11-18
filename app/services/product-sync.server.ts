@@ -5,7 +5,7 @@ import type { ShopifyGraphQLClient } from "./shopify-client.server";
 import { GET_PRODUCT_FOR_SYNC } from "../graphql/queries";
 import { PRODUCT_SET_MUTATION, PRODUCT_DELETE_MUTATION } from "../graphql/mutations";
 import { transformPrice, getExchangeRate } from "./price-transformer.server";
-import { checkProductLimit, incrementProductCount } from "./billing.server";
+import { reconcileAppPricingUsage } from "./app-pricing-usage.server";
 import {
   logSkippedMetafields,
   sanitizeMetafieldsForDestination,
@@ -124,22 +124,8 @@ export async function syncProduct(
       };
     }
 
-    // Check billing limits for new products
+    // Shopify App Pricing meters overage instead of hard-blocking creation.
     const isNewProduct = !existingMapping?.destProductGid;
-    if (isNewProduct) {
-      const limitCheck = await checkProductLimit(
-        syncRule.sourceStore.shopDomain
-      );
-      if (!limitCheck.allowed) {
-        return {
-          success: false,
-          action: "SKIP",
-          sourceGid: sourceProductGid,
-          error: `Product limit reached (${limitCheck.currentCount}/${limitCheck.limit}). Upgrade plan to sync more products.`,
-          duration: Date.now() - startTime,
-        };
-      }
-    }
 
     // Build ProductSetInput
     const input = await buildProductSetInput(
@@ -220,7 +206,9 @@ export async function syncProduct(
               lastSyncedAt: new Date(),
             },
           });
-          if (isNewProduct) await incrementProductCount(syncRule.sourceStore.shopDomain);
+          if (isNewProduct) {
+            await reconcileAppPricingUsage(syncRule.sourceStore.shopDomain);
+          }
           return {
             success: true,
             action: "CREATE",
@@ -376,9 +364,10 @@ export async function syncProduct(
       },
     });
 
-    // Increment product count for new products
+    // Recount and report the new active-product snapshot. Billing failures are
+    // retained for retry and never roll back a successful product sync.
     if (isNewProduct) {
-      await incrementProductCount(syncRule.sourceStore.shopDomain);
+      await reconcileAppPricingUsage(syncRule.sourceStore.shopDomain);
     }
 
     return {
@@ -434,6 +423,7 @@ export async function deleteProductOnDestination(
     });
 
     await prisma.productMapping.delete({ where: { id: mapping.id } });
+    await reconcileAppPricingUsage(syncRule.sourceStore.shopDomain);
 
     return {
       success: true,

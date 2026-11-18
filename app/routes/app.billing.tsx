@@ -9,20 +9,16 @@ import {
   InlineStack,
   Badge,
   Button,
-  InlineGrid,
   Divider,
-  ProgressBar,
   Banner,
 } from "@shopify/polaris";
 import { TitleBar } from "@shopify/app-bridge-react";
 import { authenticate } from "../shopify.server";
 import {
-  BILLING_PLANS,
   getShopifyManagedPricingUrl,
   syncSubscriptionFromShopifyWithStatus,
 } from "../services/billing.server";
-import prisma from "../db.server";
-import { withDbRetry } from "../utils/db-retry.server";
+import { reconcileAppPricingUsage } from "../services/app-pricing-usage.server";
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   const { admin, session } = await authenticate.admin(request);
@@ -30,39 +26,46 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const url = new URL(request.url);
   const planHandleHint = url.searchParams.get("plan_handle");
 
-  const plans = Object.entries(BILLING_PLANS).map(([key, plan]) => ({
-    key,
-    name: plan.name,
-    price: plan.price,
-    productLimit: plan.productLimit === Infinity ? "Unlimited" : String(plan.productLimit),
-    trialDays: plan.trialDays,
-  }));
-
   const managedPricingUrl = getShopifyManagedPricingUrl(shopDomain);
 
   try {
-    const { subscription, warning } = await syncSubscriptionFromShopifyWithStatus(
+    const { subscription, warning, pricing } = await syncSubscriptionFromShopifyWithStatus(
       admin,
       shopDomain,
       planHandleHint
     );
-    const usage = await withDbRetry(() =>
-      prisma.usageTracker.findUnique({ where: { shopDomain } })
-    );
-    const planName =
-      BILLING_PLANS[subscription.plan as keyof typeof BILLING_PLANS]?.name ||
-      subscription.plan;
+    const usage = await reconcileAppPricingUsage(shopDomain);
 
     return json({
       subscription: {
-        plan: subscription.plan,
         status: subscription.status,
-        productLimit: subscription.productLimit,
         trialEndsAt: subscription.trialEndsAt?.toISOString() || null,
-        planName,
+        planName:
+          pricing?.planDisplayName ||
+          subscription.planDisplayName ||
+          subscription.plan,
+        recurringAmount:
+          pricing?.recurringAmount || subscription.recurringAmount || null,
+        recurringCurrency:
+          pricing?.recurringCurrency || subscription.recurringCurrency || null,
+        meterHandle:
+          pricing?.meterHandle || subscription.usageMeterHandle || null,
+        usageQuantity:
+          pricing?.usageQuantity || subscription.usageQuantity || null,
+        usageCostAmount:
+          pricing?.usageCostAmount || subscription.usageCostAmount || null,
+        usageCostCurrency:
+          pricing?.usageCostCurrency || subscription.usageCostCurrency || null,
+        cycleEnd:
+          pricing?.cycleEnd?.toISOString() ||
+          subscription.currentPeriodEnd?.toISOString() ||
+          null,
       },
-      usage: { syncedProductCount: usage?.syncedProductCount ?? 0 },
-      plans,
+      usage: {
+        activeProductCount: usage.activeProductCount,
+        warning: usage.warning,
+        skippedReason: usage.skippedReason,
+      },
       managedPricingUrl,
       loadError: warning,
     });
@@ -71,14 +74,22 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     // Degrade gracefully to a default Free view so the page still renders.
     return json({
       subscription: {
-        plan: "FREE",
         status: "ACTIVE",
-        productLimit: BILLING_PLANS.FREE.productLimit,
         trialEndsAt: null,
-        planName: BILLING_PLANS.FREE.name,
+        planName: "Current plan",
+        recurringAmount: null,
+        recurringCurrency: null,
+        meterHandle: null,
+        usageQuantity: null,
+        usageCostAmount: null,
+        usageCostCurrency: null,
+        cycleEnd: null,
       },
-      usage: { syncedProductCount: 0 },
-      plans,
+      usage: {
+        activeProductCount: 0,
+        warning: null,
+        skippedReason: null,
+      },
       managedPricingUrl,
       loadError:
         "Couldn't load your current subscription right now (temporary connection issue). Plan changes may be unavailable until you reload.",
@@ -87,15 +98,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
 };
 
 export default function BillingPage() {
-  const { subscription, usage, plans, loadError, managedPricingUrl } = useLoaderData<typeof loader>();
-
-  const currentPlan = subscription.plan;
-  const usagePercent =
-    subscription.productLimit > 0 && subscription.productLimit < 999999999
-      ? Math.round(
-          (usage.syncedProductCount / subscription.productLimit) * 100
-        )
-      : 0;
+  const { subscription, usage, loadError, managedPricingUrl } = useLoaderData<typeof loader>();
 
   // Break out of the embedded iframe to Shopify's managed pricing page.
   // App Bridge intercepts window.open(..., "_top") and navigates the admin.
@@ -114,11 +117,18 @@ export default function BillingPage() {
             <p>{loadError}</p>
           </Banner>
         )}
+        {usage.warning && (
+          <Banner tone="warning" title="Usage reporting is pending">
+            <p>
+              Product syncing is continuing normally. Shopify usage will be
+              retried the next time this app is active.
+            </p>
+          </Banner>
+        )}
         <Banner tone="info">
           <p>
-            Plans are managed by Shopify. Choosing a plan opens Shopify's secure
-            pricing page, and your selection is confirmed automatically when you
-            return.
+            Shopify is the source of truth for plan prices, allowances, trials,
+            and usage charges. Manage plans on Shopify's secure pricing page.
           </p>
         </Banner>
         {/* Current Plan */}
@@ -147,84 +157,69 @@ export default function BillingPage() {
             <BlockStack gap="200">
               <InlineStack align="space-between">
                 <Text as="span" variant="bodyMd">
-                  Products synced
+                  Active destination products
                 </Text>
                 <Text as="span" variant="bodyMd" fontWeight="semibold">
-                  {usage.syncedProductCount} /{" "}
-                  {subscription.productLimit >= 999999999
-                    ? "Unlimited"
-                    : subscription.productLimit}
+                  {usage.activeProductCount}
                 </Text>
               </InlineStack>
-              {usagePercent > 0 && (
-                <ProgressBar
-                  progress={Math.min(usagePercent, 100)}
-                  tone={usagePercent >= 90 ? "critical" : usagePercent >= 70 ? "highlight" : "primary"}
-                  size="small"
-                />
+              {subscription.recurringAmount && (
+                <InlineStack align="space-between">
+                  <Text as="span" variant="bodyMd">
+                    Recurring subscription
+                  </Text>
+                  <Text as="span" variant="bodyMd" fontWeight="semibold">
+                    {subscription.recurringCurrency || "USD"} {subscription.recurringAmount}
+                  </Text>
+                </InlineStack>
+              )}
+              {subscription.meterHandle ? (
+                <>
+                  <InlineStack align="space-between">
+                    <Text as="span" variant="bodyMd">
+                      Shopify usage this cycle
+                    </Text>
+                    <Text as="span" variant="bodyMd" fontWeight="semibold">
+                      {subscription.usageQuantity || "0"} products
+                    </Text>
+                  </InlineStack>
+                  <InlineStack align="space-between">
+                    <Text as="span" variant="bodyMd">
+                      Current usage charge
+                    </Text>
+                    <Text as="span" variant="bodyMd" fontWeight="semibold">
+                      {subscription.usageCostCurrency || "USD"} {subscription.usageCostAmount || "0.00"}
+                    </Text>
+                  </InlineStack>
+                </>
+              ) : (
+                <Text as="p" variant="bodySm" tone="subdued">
+                  {usage.skippedReason || "This plan has no product usage meter."}
+                </Text>
+              )}
+              {subscription.cycleEnd && (
+                <Text as="p" variant="bodySm" tone="subdued">
+                  Current billing cycle ends {new Date(subscription.cycleEnd).toLocaleDateString()}.
+                </Text>
               )}
             </BlockStack>
           </BlockStack>
         </Card>
 
-        {/* Plan Options */}
-        <Text as="h2" variant="headingMd">
-          Available Plans
-        </Text>
-        <InlineGrid columns={{ xs: 1, sm: 2, lg: 4 }} gap="400">
-          {plans.map((plan: any) => {
-            const isCurrent = plan.key === currentPlan;
-            return (
-              <Card key={plan.key}>
-                <BlockStack gap="300">
-                  <InlineStack align="space-between" blockAlign="center">
-                    <Text as="h3" variant="headingMd">
-                      {plan.name}
-                    </Text>
-                    {isCurrent && <Badge tone="success">Current</Badge>}
-                  </InlineStack>
-
-                  <Text as="p" variant="headingXl">
-                    ${plan.price}
-                    <Text as="span" variant="bodySm" tone="subdued">
-                      /month
-                    </Text>
-                  </Text>
-
-                  <BlockStack gap="100">
-                    <Text as="p" variant="bodyMd">
-                      Up to {plan.productLimit} products
-                    </Text>
-                    <Text as="p" variant="bodyMd">
-                      Unlimited destination stores
-                    </Text>
-                    <Text as="p" variant="bodyMd">
-                      Real-time + scheduled sync
-                    </Text>
-                    {plan.trialDays > 0 && (
-                      <Text as="p" variant="bodySm" tone="success">
-                        {plan.trialDays}-day free trial
-                      </Text>
-                    )}
-                  </BlockStack>
-
-                  <Button
-                    variant={isCurrent ? "secondary" : "primary"}
-                    disabled={isCurrent}
-                    onClick={goToManagedPricing}
-                    fullWidth
-                  >
-                    {isCurrent
-                      ? "Current Plan"
-                      : plan.price === 0
-                      ? "Downgrade"
-                      : "Choose plan"}
-                  </Button>
-                </BlockStack>
-              </Card>
-            );
-          })}
-        </InlineGrid>
+        <Card>
+          <BlockStack gap="300">
+            <Text as="h2" variant="headingMd">
+              Change or review your plan
+            </Text>
+            <Text as="p" variant="bodyMd" tone="subdued">
+              Shopify displays the latest published plans and confirms any
+              recurring or usage charges before applying your selection.
+            </Text>
+            <Button variant="primary" onClick={goToManagedPricing}>
+              Manage plans on Shopify
+            </Button>
+          </BlockStack>
+        </Card>
       </BlockStack>
     </Page>
   );

@@ -24,6 +24,7 @@ import {
 import { withDbRetry } from "../utils/db-retry.server";
 import { getAccountShop } from "../services/store-management.server";
 import { CatalogOverview, FeatureShortcuts } from "../components/CatalogOverview";
+import { reconcileAppPricingUsage } from "../services/app-pricing-usage.server";
 
 const EMPTY_STATS = {
   connectedStores: 0,
@@ -31,8 +32,7 @@ const EMPTY_STATS = {
   successCount: 0,
   errorCount: 0,
   syncedProducts: 0,
-  productLimit: 50,
-  plan: "FREE",
+  plan: "Current plan",
 };
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
@@ -44,6 +44,9 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       ownerShop === session.shop
         ? await syncSubscriptionFromShopify(admin, ownerShop)
         : await withDbRetry(() => getSubscription(ownerShop));
+    if (ownerShop === session.shop) {
+      await reconcileAppPricingUsage(ownerShop);
+    }
     const dayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
     const [
       connectedStores,
@@ -81,8 +84,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         successCount,
         errorCount,
         syncedProducts: usage?.syncedProductCount ?? 0,
-        productLimit: subscription.productLimit,
-        plan: subscription.plan,
+        plan: subscription.planDisplayName || subscription.plan,
       },
       recentLogs: recentLogs.map((log) => ({
         id: log.id,
@@ -123,11 +125,6 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
 export default function Dashboard() {
   const { stats, recentLogs, loadError, catalogRules, catalogStores } = useLoaderData<typeof loader>();
 
-  const usagePercent =
-    stats.productLimit > 0 && stats.productLimit < 999999999
-      ? Math.round((stats.syncedProducts / stats.productLimit) * 100)
-      : 0;
-
   return (
     <Page>
       <TitleBar title="Store Sync Dashboard" />
@@ -137,19 +134,6 @@ export default function Dashboard() {
             <p>{loadError}</p>
           </Banner>
         )}
-        {usagePercent >= 80 && (
-          <Banner
-            title="Approaching product limit"
-            tone="warning"
-            action={{ content: "Upgrade Plan", url: "/app/billing" }}
-          >
-            <p>
-              You've used {stats.syncedProducts} of {stats.productLimit}{" "}
-              products on the {stats.plan} plan.
-            </p>
-          </Banner>
-        )}
-
         <InlineGrid columns={{ xs: 1, sm: 2, lg: 4 }} gap="400">
           <Card>
             <BlockStack gap="200">
@@ -202,7 +186,7 @@ export default function Dashboard() {
                 Product Usage
               </Text>
               <Text as="p" variant="headingXl">
-                {stats.syncedProducts} / {stats.productLimit >= 999999999 ? "Unlimited" : stats.productLimit}
+                {stats.syncedProducts}
               </Text>
               <InlineStack gap="200">
                 <Badge>{stats.plan}</Badge>

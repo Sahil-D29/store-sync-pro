@@ -29,6 +29,9 @@ export const BILLING_PLANS = {
   },
 } as const;
 
+export const ACTIVE_PRODUCTS_METER_HANDLE =
+  process.env.SHOPIFY_USAGE_METER_HANDLE || "active_synced_products";
+
 const GET_SHOPIFY_BILLING_CONTEXT_QUERY = `#graphql
   query ShopifyBillingContext {
     shop {
@@ -65,6 +68,7 @@ const GET_ACTIVE_APP_PRICING_SUBSCRIPTION_QUERY = `#graphql
       cancelAtEndOfCycle
       trialEndsAt
       currentBillingCycle {
+        startTime
         endTime
       }
       items {
@@ -73,6 +77,25 @@ const GET_ACTIVE_APP_PRICING_SUBSCRIPTION_QUERY = `#graphql
         price {
           __typename
           active
+          currency
+          ... on FlatRatePrice {
+            amount
+          }
+          ... on TieredPrice {
+            tiersMode
+            tiers {
+              upTo
+              amountPerUnit
+              amount
+            }
+          }
+        }
+        usage {
+          quantity
+          cost {
+            amount
+            currencyCode
+          }
         }
       }
       legacySubscriptionId
@@ -97,11 +120,27 @@ type ShopifyBillingContext = {
   appId: string;
 };
 
-type PartnerSubscriptionItem = {
+export type PartnerSubscriptionItem = {
   handle?: string | null;
   description?: string | null;
   price?: {
+    __typename?: string | null;
     active?: boolean | null;
+    currency?: string | null;
+    amount?: string | null;
+    tiersMode?: string | null;
+    tiers?: Array<{
+      upTo?: string | null;
+      amountPerUnit?: string | null;
+      amount?: string | null;
+    }> | null;
+  } | null;
+  usage?: {
+    quantity?: string | null;
+    cost?: {
+      amount?: string | null;
+      currencyCode?: string | null;
+    } | null;
   } | null;
 };
 
@@ -109,6 +148,7 @@ type PartnerActiveSubscription = {
   trialEndsAt?: string | null;
   cancelAtEndOfCycle?: boolean | null;
   currentBillingCycle?: {
+    startTime?: string | null;
     endTime?: string | null;
   } | null;
   items?: PartnerSubscriptionItem[] | null;
@@ -127,6 +167,22 @@ type AdminActiveSubscription = {
 type SyncResult = {
   subscription: Awaited<ReturnType<typeof getSubscription>>;
   warning: string | null;
+  pricing: ShopifyPricingDetails | null;
+};
+
+export type ShopifyPricingDetails = {
+  shopId: string;
+  planHandle: string | null;
+  planDisplayName: string;
+  recurringAmount: string | null;
+  recurringCurrency: string | null;
+  meterHandle: string | null;
+  usageQuantity: string | null;
+  usageCostAmount: string | null;
+  usageCostCurrency: string | null;
+  cycleStart: Date | null;
+  cycleEnd: Date | null;
+  trialEndsAt: Date | null;
 };
 
 function productLimitForPlan(plan: BillingPlan): number {
@@ -374,13 +430,64 @@ function activeSubscriptionPlan(
   planHandleHint?: string | null
 ): { plan: BillingPlan | null; planHandle: string | null } {
   const items = subscription.items || [];
-  const activeItem =
-    items.find((item) => item?.price?.active !== false) || items[0] || null;
+  // A combined plan contains both the recurring plan item and a TieredPrice
+  // usage meter. Never treat the meter handle as the selected plan handle.
+  const activeItem = selectActivePricingItems(items).planItem;
 
   const planHandle = activeItem?.handle || planHandleHint || null;
   const plan = planFromShopifyPricing(planHandle, activeItem?.description);
 
   return { plan, planHandle };
+}
+
+export function selectActivePricingItems(items: PartnerSubscriptionItem[]) {
+  const planItem =
+    items.find(
+      (item) =>
+        item?.price?.active !== false &&
+        item?.price?.__typename === "FlatRatePrice"
+    ) || items.find((item) => planFromConfiguredHandle(item?.handle)) || null;
+  const usageItem =
+    items.find(
+      (item) =>
+        item?.price?.active !== false &&
+        item?.price?.__typename === "TieredPrice" &&
+        item?.handle === ACTIVE_PRODUCTS_METER_HANDLE
+    ) || null;
+
+  return { planItem, usageItem };
+}
+
+function pricingDetailsFromPartnerSubscription(
+  context: ShopifyBillingContext,
+  subscription: PartnerActiveSubscription,
+  planHandleHint?: string | null
+): ShopifyPricingDetails {
+  const items = subscription.items || [];
+  const { planItem, usageItem } = selectActivePricingItems(items);
+  const planHandle = planItem?.handle || planHandleHint || null;
+  const mappedPlan = planFromShopifyPricing(planHandle);
+
+  return {
+    shopId: context.shopId,
+    planHandle,
+    planDisplayName:
+      planItem?.description ||
+      (mappedPlan ? BILLING_PLANS[mappedPlan].name : null) ||
+      "Current plan",
+    recurringAmount: planItem?.price?.amount || null,
+    recurringCurrency: planItem?.price?.currency || null,
+    meterHandle: usageItem?.handle || null,
+    usageQuantity: usageItem?.usage?.quantity || null,
+    usageCostAmount: usageItem?.usage?.cost?.amount || null,
+    usageCostCurrency:
+      usageItem?.usage?.cost?.currencyCode ||
+      usageItem?.price?.currency ||
+      null,
+    cycleStart: parseDate(subscription.currentBillingCycle?.startTime),
+    cycleEnd: parseDate(subscription.currentBillingCycle?.endTime),
+    trialEndsAt: parseDate(subscription.trialEndsAt),
+  };
 }
 
 function adminSubscriptionPlan(
@@ -405,8 +512,16 @@ async function upsertFreeSubscription(
       shopifyShopGid: context?.shopId || null,
       shopifyAppGid: context?.appId || null,
       planHandle: process.env.SHOPIFY_PLAN_HANDLE_FREE || "free",
+      planDisplayName: "Free",
+      recurringAmount: "0",
+      recurringCurrency: "USD",
+      usageMeterHandle: null,
+      usageQuantity: null,
+      usageCostAmount: null,
+      usageCostCurrency: null,
       status: "ACTIVE",
       trialEndsAt: null,
+      currentPeriodStart: null,
       currentPeriodEnd: null,
       lastSyncedAt: new Date(),
     },
@@ -417,6 +532,9 @@ async function upsertFreeSubscription(
       shopifyShopGid: context?.shopId || null,
       shopifyAppGid: context?.appId || null,
       planHandle: process.env.SHOPIFY_PLAN_HANDLE_FREE || "free",
+      planDisplayName: "Free",
+      recurringAmount: "0",
+      recurringCurrency: "USD",
       status: "ACTIVE",
       lastSyncedAt: new Date(),
     },
@@ -431,7 +549,7 @@ async function syncSubscriptionFromAdminFallback(
 ): Promise<SyncResult> {
   if (planFromShopifyPricing(planHandleHint) === "FREE") {
     const subscription = await upsertFreeSubscription(shopDomain, context);
-    return { subscription, warning: null };
+    return { subscription, warning: null, pricing: null };
   }
 
   const activeSubscriptions = await queryAdminActiveSubscriptions(
@@ -441,7 +559,7 @@ async function syncSubscriptionFromAdminFallback(
 
   if (activeSubscriptions.length === 0) {
     const subscription = await upsertFreeSubscription(shopDomain, context);
-    return { subscription, warning: null };
+    return { subscription, warning: null, pricing: null };
   }
 
   const activeSubscription = activeSubscriptions[0];
@@ -456,6 +574,7 @@ async function syncSubscriptionFromAdminFallback(
       subscription,
       warning:
         "Couldn't map the current Shopify pricing plan. Reload after Shopify finishes updating the subscription.",
+      pricing: null,
     };
   }
 
@@ -468,6 +587,7 @@ async function syncSubscriptionFromAdminFallback(
       shopifyShopGid: context.shopId,
       shopifyAppGid: context.appId,
       planHandle,
+      planDisplayName: activeSubscription.name || BILLING_PLANS[plan].name,
       status: statusFromAdminSubscription(activeSubscription),
       trialEndsAt: null,
       currentPeriodEnd: parseDate(activeSubscription.currentPeriodEnd),
@@ -481,6 +601,7 @@ async function syncSubscriptionFromAdminFallback(
       shopifyShopGid: context.shopId,
       shopifyAppGid: context.appId,
       planHandle,
+      planDisplayName: activeSubscription.name || BILLING_PLANS[plan].name,
       status: statusFromAdminSubscription(activeSubscription),
       trialEndsAt: null,
       currentPeriodEnd: parseDate(activeSubscription.currentPeriodEnd),
@@ -488,7 +609,7 @@ async function syncSubscriptionFromAdminFallback(
     },
   });
 
-  return { subscription, warning: null };
+  return { subscription, warning: null, pricing: null };
 }
 
 /**
@@ -524,24 +645,31 @@ export async function syncSubscriptionFromShopifyWithStatus(
 
     if (!activeSubscription) {
       const subscription = await upsertFreeSubscription(shopDomain, context);
-      return { subscription, warning: configWarning };
+      return { subscription, warning: configWarning, pricing: null };
     }
 
+    const existing = await prisma.subscription.findUnique({
+      where: { shopDomain },
+    });
+    const effectivePlanHandleHint = planHandleHint || existing?.planHandle;
     const { plan, planHandle } = activeSubscriptionPlan(
       activeSubscription,
-      planHandleHint
+      effectivePlanHandleHint
     );
-
-    if (!plan) {
-      const subscription = await getSubscription(shopDomain);
-      return {
-        subscription,
-        warning:
-          "Shopify returned an active pricing plan that this app could not map. Check SHOPIFY_PLAN_HANDLE_* configuration.",
-      };
-    }
+    const pricing = pricingDetailsFromPartnerSubscription(
+      context,
+      activeSubscription,
+      effectivePlanHandleHint
+    );
+    // The enum is retained for backwards compatibility, but display and usage
+    // behavior now come from Shopify. New Partner plans therefore do not need
+    // an application deploy before they can be shown to merchants.
+    const localPlan = plan || existing?.plan || "FREE";
 
     const trialEndsAt = parseDate(activeSubscription.trialEndsAt);
+    const currentPeriodStart = parseDate(
+      activeSubscription.currentBillingCycle?.startTime
+    );
     const currentPeriodEnd = parseDate(
       activeSubscription.currentBillingCycle?.endTime
     );
@@ -550,33 +678,57 @@ export async function syncSubscriptionFromShopifyWithStatus(
     const subscription = await prisma.subscription.upsert({
       where: { shopDomain },
       update: {
-        plan,
-        productLimit: productLimitForPlan(plan),
+        plan: localPlan,
+        productLimit: productLimitForPlan(localPlan),
         shopifyChargeGid: activeSubscription.legacySubscriptionId || null,
         shopifyShopGid: context.shopId,
         shopifyAppGid: context.appId,
         planHandle,
+        planDisplayName: pricing.planDisplayName,
+        recurringAmount: pricing.recurringAmount,
+        recurringCurrency: pricing.recurringCurrency,
+        usageMeterHandle: pricing.meterHandle,
+        usageQuantity: pricing.usageQuantity,
+        usageCostAmount: pricing.usageCostAmount,
+        usageCostCurrency: pricing.usageCostCurrency,
         status,
         trialEndsAt,
+        currentPeriodStart,
         currentPeriodEnd,
         lastSyncedAt: new Date(),
       },
       create: {
         shopDomain,
-        plan,
-        productLimit: productLimitForPlan(plan),
+        plan: localPlan,
+        productLimit: productLimitForPlan(localPlan),
         shopifyChargeGid: activeSubscription.legacySubscriptionId || null,
         shopifyShopGid: context.shopId,
         shopifyAppGid: context.appId,
         planHandle,
+        planDisplayName: pricing.planDisplayName,
+        recurringAmount: pricing.recurringAmount,
+        recurringCurrency: pricing.recurringCurrency,
+        usageMeterHandle: pricing.meterHandle,
+        usageQuantity: pricing.usageQuantity,
+        usageCostAmount: pricing.usageCostAmount,
+        usageCostCurrency: pricing.usageCostCurrency,
         status,
         trialEndsAt,
+        currentPeriodStart,
         currentPeriodEnd,
         lastSyncedAt: new Date(),
       },
     });
 
-    return { subscription, warning: configWarning };
+    return {
+      subscription,
+      warning:
+        configWarning ||
+        (!plan
+          ? "The active Shopify plan is not mapped to a legacy local tier, but Shopify pricing and usage remain active."
+          : null),
+      pricing,
+    };
   } catch (e) {
     console.warn(
       "[Billing] Shopify App Pricing sync failed; keeping local subscription:",
@@ -588,6 +740,7 @@ export async function syncSubscriptionFromShopifyWithStatus(
       warning:
         configWarning ||
         "Couldn't confirm your current Shopify App Pricing subscription right now. Reload this page after returning from Shopify billing.",
+      pricing: null,
     };
   }
 }

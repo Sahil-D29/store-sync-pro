@@ -570,7 +570,8 @@ test(
       );
       assert.equal(mutations, beforeChange);
 
-      // The existing plan limit remains enforced for newly created products.
+      // Product allowances are metered by Shopify and no longer hard-block
+      // newly created destination products.
       await db.usageTracker.upsert({
         where: { shopDomain: owner },
         update: { syncedProductCount: 50 },
@@ -590,9 +591,8 @@ test(
           state.snapshotId!,
         ),
       );
-      assert.equal(limited.status, "COMPLETED_WITH_ERRORS");
-      assert.match(JSON.stringify(limited.result), /Product limit reached/);
-      assert.equal(mutations, beforeChange);
+      assert.equal(limited.status, "COMPLETED");
+      assert.equal(mutations, beforeChange + 1);
 
       const interrupted = await db.catalogJob.create({
         data: {

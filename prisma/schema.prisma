@@ -454,9 +454,17 @@ model Subscription {
   shopifyShopGid   String?
   shopifyAppGid    String?
   planHandle       String?
+  planDisplayName  String?
+  recurringAmount  String?
+  recurringCurrency String?
+  usageMeterHandle String?
+  usageQuantity    String?
+  usageCostAmount  String?
+  usageCostCurrency String?
   productLimit     Int              @default(50)
   status           SubscriptionStatus @default(ACTIVE)
   trialEndsAt      DateTime?
+  currentPeriodStart DateTime?
   currentPeriodEnd DateTime?
   lastSyncedAt     DateTime?
   createdAt        DateTime         @default(now())
@@ -485,4 +493,47 @@ model UsageTracker {
   syncedProductCount Int    @default(0)
   lastCountedAt      DateTime @default(now())
   updatedAt          DateTime @updatedAt
+}
+
+// Activity-triggered snapshots sent to Shopify App Pricing. A cycle records
+// the quantity the app has already targeted; individual events retain the
+// permanent Shopify idempotency key used for safe retries.
+model BillingUsageCycle {
+  id               String   @id @default(cuid())
+  shopDomain       String
+  shopifyShopGid   String
+  meterHandle      String
+  cycleStart       DateTime
+  cycleEnd         DateTime
+  reportedQuantity Int      @default(0)
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  events BillingUsageEvent[]
+
+  @@unique([shopDomain, cycleStart, meterHandle])
+  @@index([shopDomain, cycleEnd])
+}
+
+model BillingUsageEvent {
+  id                 String                  @id @default(cuid())
+  cycleId            String
+  cycle              BillingUsageCycle       @relation(fields: [cycleId], references: [id], onDelete: Cascade)
+  idempotencyKey     String                  @unique
+  delta              Int
+  activeProductCount Int
+  status             BillingUsageEventStatus @default(PENDING)
+  attempts           Int                    @default(0)
+  lastError          String?
+  acceptedAt         DateTime?
+  createdAt          DateTime               @default(now())
+  updatedAt          DateTime               @updatedAt
+
+  @@index([status, createdAt])
+  @@index([cycleId, createdAt])
+}
+
+enum BillingUsageEventStatus {
+  PENDING
+  ACCEPTED
 }
