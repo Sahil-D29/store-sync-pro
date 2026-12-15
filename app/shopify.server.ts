@@ -25,8 +25,9 @@ const shopify = shopifyApp({
   distribution: AppDistribution.AppStore,
   future: {
     unstable_newEmbeddedAuthStrategy: true,
-    // Offline tokens are intentionally NON-expiring: destination stores are
-    // never opened embedded, so an expiring token would silently break syncs.
+    // Required for public apps. The official session layer refreshes expiring
+    // offline tokens before background Admin API work uses them.
+    expiringOfflineAccessTokens: true,
   },
   hooks: {
     afterAuth: async ({ session }) => {

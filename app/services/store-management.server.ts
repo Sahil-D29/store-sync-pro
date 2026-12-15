@@ -1,7 +1,10 @@
 import type { AuthMethod } from "@prisma/client";
 import prisma from "../db.server";
 import { encrypt, decrypt } from "../utils/encryption.server";
-import { validateStoreToken } from "./shopify-client.server";
+import {
+  getOAuthAccessToken,
+  validateStoreToken,
+} from "./shopify-client.server";
 
 /**
  * Resolve the "account" a shop belongs to. An account is identified by the
@@ -44,7 +47,8 @@ export async function ensureStoreRegistered(session: {
     await prisma.connectedStore.update({
       where: { shopDomain },
       data: {
-        ...(token ? { accessToken: encrypt(token) } : {}),
+        accessToken: null,
+        authMethod: "OAUTH",
         status: existing.status === "DISCONNECTED" ? "DISCONNECTED" : "ACTIVE",
         ownerShop:
           existing.ownerShop ||
@@ -69,7 +73,7 @@ export async function ensureStoreRegistered(session: {
     data: {
       shopDomain,
       ownerShop: shopDomain,
-      accessToken: encrypt(token || ""),
+      accessToken: null,
       shopName,
       currencyCode: currencyCode || "USD",
       isBaseStore: true,
@@ -120,16 +124,10 @@ export async function connectStoreViaOAuth(
     };
   }
 
-  // Look up the offline session created by Shopify OAuth when the app was installed
-  const session = await prisma.session.findFirst({
-    where: {
-      shop: shopDomain,
-      isOnline: false,
-    },
-    orderBy: { id: "desc" },
-  });
-
-  if (!session || !session.accessToken) {
+  let accessToken: string;
+  try {
+    accessToken = await getOAuthAccessToken(shopDomain);
+  } catch {
     return {
       success: false,
       error: `No session found for ${shopDomain}. Please install the app on that store first, then come back here and click "Verify & Connect".`,
@@ -137,7 +135,7 @@ export async function connectStoreViaOAuth(
   }
 
   // Validate the token works
-  const validation = await validateStoreToken(shopDomain, session.accessToken);
+  const validation = await validateStoreToken(shopDomain, accessToken);
   if (!validation.valid) {
     return {
       success: false,
@@ -145,13 +143,10 @@ export async function connectStoreViaOAuth(
     };
   }
 
-  // Encrypt and store
-  const encryptedToken = encrypt(session.accessToken);
-
   const store = await prisma.connectedStore.upsert({
     where: { shopDomain },
     update: {
-      accessToken: encryptedToken,
+      accessToken: null,
       shopName: validation.shopName,
       currencyCode: validation.currencyCode || "USD",
       authMethod: "OAUTH" as AuthMethod,
@@ -161,7 +156,7 @@ export async function connectStoreViaOAuth(
     },
     create: {
       shopDomain,
-      accessToken: encryptedToken,
+      accessToken: null,
       shopName: validation.shopName,
       currencyCode: validation.currencyCode || "USD",
       authMethod: "OAUTH" as AuthMethod,
@@ -237,18 +232,16 @@ export async function connectStoreWithToken(
  */
 export async function registerBaseStore(
   shopDomain: string,
-  accessToken: string,
   shopName?: string
 ): Promise<any> {
   shopDomain = normalizeDomain(shopDomain);
-  const encryptedToken = encrypt(accessToken);
 
   // A base store is its own account (ownerShop = self). Do NOT touch other
   // accounts' base stores — each merchant has their own isolated base store.
   return prisma.connectedStore.upsert({
     where: { shopDomain },
     update: {
-      accessToken: encryptedToken,
+      accessToken: null,
       shopName,
       isBaseStore: true,
       ownerShop: shopDomain,
@@ -257,7 +250,7 @@ export async function registerBaseStore(
     },
     create: {
       shopDomain,
-      accessToken: encryptedToken,
+      accessToken: null,
       shopName,
       isBaseStore: true,
       ownerShop: shopDomain,
@@ -351,37 +344,22 @@ export async function refreshStoreConnection(storeId: string): Promise<{
 
   if (!store) return { success: false, error: "Store not found" };
 
-  // First, try to get a fresh token from the Session table (handles token rotation)
-  const offlineSession = await prisma.session.findFirst({
-    where: {
-      shop: store.shopDomain,
-      isOnline: false,
-    },
-    orderBy: { id: "desc" },
-  });
-
-  let tokenToValidate = decrypt(store.accessToken);
-
-  // If we found a session token that differs from stored, try the session token first
-  if (offlineSession?.accessToken && offlineSession.accessToken !== tokenToValidate) {
-    const sessionValidation = await validateStoreToken(store.shopDomain, offlineSession.accessToken);
-    if (sessionValidation.valid) {
-      // Session token works — update the stored token
-      const encryptedToken = encrypt(offlineSession.accessToken);
-      await prisma.connectedStore.update({
-        where: { id: storeId },
-        data: {
-          accessToken: encryptedToken,
-          status: "ACTIVE",
-          shopName: sessionValidation.shopName || store.shopName,
-          currencyCode: sessionValidation.currencyCode || store.currencyCode,
-        },
-      });
-      return { success: true };
+  let tokenToValidate: string;
+  try {
+    if (store.authMethod === "CUSTOM_TOKEN") {
+      if (!store.accessToken) throw new Error("Custom token is missing");
+      tokenToValidate = decrypt(store.accessToken);
+    } else {
+      tokenToValidate = await getOAuthAccessToken(store.shopDomain);
     }
+  } catch (error) {
+    await prisma.connectedStore.update({
+      where: { id: storeId },
+      data: { status: "ERROR" },
+    });
+    return { success: false, error: (error as Error).message };
   }
 
-  // Fall back to validating the stored token
   const validation = await validateStoreToken(store.shopDomain, tokenToValidate);
 
   if (!validation.valid) {

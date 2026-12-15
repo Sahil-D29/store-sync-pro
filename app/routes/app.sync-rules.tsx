@@ -210,19 +210,6 @@ const DEFAULT_FORM = {
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   const { session } = await authenticate.admin(request);
 
-  // Keep ConnectedStore tokens fresh from the active Shopify session
-  if (session?.shop && session?.accessToken) {
-    try {
-      const { encrypt } = await import("../utils/encryption.server");
-      await prisma.connectedStore.updateMany({
-        where: { shopDomain: session.shop },
-        data: { accessToken: encrypt(session.accessToken) },
-      });
-    } catch (e) {
-      console.warn("[SyncRules] Token refresh failed:", (e as Error).message);
-    }
-  }
-
   try {
     const ownerShop = await withDbRetry(() => getAccountShop(session.shop));
     const [syncRules, stores, priceRules] = await withDbRetry(() =>
@@ -277,20 +264,6 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
 
 export const action = async ({ request }: ActionFunctionArgs) => {
   const { session } = await authenticate.admin(request);
-
-  // Keep ConnectedStore tokens fresh from the active Shopify session
-  if (session?.shop && session?.accessToken) {
-    try {
-      const { encrypt } = await import("../utils/encryption.server");
-      await prisma.connectedStore.updateMany({
-        where: { shopDomain: session.shop },
-        data: { accessToken: encrypt(session.accessToken) },
-      });
-    } catch (e) {
-      // Non-critical: token refresh failed, continue with action
-      console.warn("[SyncRules] Token refresh failed:", (e as Error).message);
-    }
-  }
 
   const formData = await request.formData();
   const intent = formData.get("intent") as string;

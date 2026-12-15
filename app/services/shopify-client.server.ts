@@ -59,6 +59,33 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+async function markAuthenticationFailure(
+  shopDomain: string,
+  error: ShopifyHttpError
+): Promise<void> {
+  if (error.reason !== "unauthorized" && error.reason !== "legacy_token") {
+    return;
+  }
+  try {
+    const store = await prisma.connectedStore.update({
+      where: { shopDomain },
+      data: { status: "ERROR" },
+      select: { id: true },
+    });
+    await prisma.syncRule.updateMany({
+      where: {
+        isActive: true,
+        OR: [{ sourceStoreId: store.id }, { destStoreId: store.id }],
+      },
+      data: { isActive: false },
+    });
+  } catch (markError) {
+    console.error(
+      `[ClientFactory] Failed to mark ${shopDomain} for reconnection: ${(markError as Error).message}`
+    );
+  }
+}
+
 export class ShopifyGraphQLClient {
   private shopDomain: string;
   private accessToken: string;
@@ -104,11 +131,13 @@ export class ShopifyGraphQLClient {
     }
 
     if (!response.ok) {
-      throw createShopifyAdminHttpError(response, {
+      const error = await createShopifyAdminHttpError(response, {
         shopDomain: this.shopDomain,
         apiSurface: "admin_graphql",
         operation: "graphql_query",
       });
+      await markAuthenticationFailure(this.shopDomain, error);
+      throw error;
     }
 
     const result: GraphQLResponse<T> = await response.json();
@@ -186,11 +215,13 @@ export class ShopifyGraphQLClient {
     }
 
     if (!response.ok) {
-      throw createShopifyAdminHttpError(response, {
+      const error = await createShopifyAdminHttpError(response, {
         shopDomain: this.shopDomain,
         apiSurface: "admin_rest",
         operation: "rest_get",
       });
+      await markAuthenticationFailure(this.shopDomain, error);
+      throw error;
     }
 
     return response.json();
@@ -220,11 +251,13 @@ export class ShopifyGraphQLClient {
     }
 
     if (!response.ok) {
-      throw createShopifyAdminHttpError(response, {
+      const error = await createShopifyAdminHttpError(response, {
         shopDomain: this.shopDomain,
         apiSurface: "admin_rest",
         operation: "rest_post",
       });
+      await markAuthenticationFailure(this.shopDomain, error);
+      throw error;
     }
 
     const text = await response.text();
@@ -288,39 +321,31 @@ export async function createClientForStore(
     throw new Error(`Store is disconnected: ${store.shopDomain}`);
   }
 
-  // Try to get the freshest token from the Session table
-  // (PrismaSessionStorage keeps this updated on each auth)
-  // Strategy: try offline session first (id = "offline_<shop>"), then any session for this shop
-  const offlineSession = await prisma.session.findUnique({
-    where: { id: `offline_${store.shopDomain}` },
-  });
-
-  if (offlineSession?.accessToken) {
-    // Shopify offline access tokens do NOT expire (valid until app is uninstalled).
-    // The `expires` field may be set incorrectly — ignore it for offline sessions.
-    console.log(`[ClientFactory] Using offline session token for ${store.shopDomain} (id=${offlineSession.id})`);
-    return new ShopifyGraphQLClient(store.shopDomain, offlineSession.accessToken);
-  }
-
-  // Fallback: find ANY session for this shop (online sessions from token exchange)
-  const anySession = await prisma.session.findFirst({
-    where: { shop: store.shopDomain },
-    orderBy: { id: "desc" },
-  });
-
-  if (anySession?.accessToken) {
-    const isExpired = anySession.expires && new Date(anySession.expires) < new Date();
-    console.log(`[ClientFactory] Using session token for ${store.shopDomain} (id=${anySession.id}, isOnline=${anySession.isOnline}, expires=${anySession.expires}, expired=${isExpired})`);
-    if (!isExpired) {
-      return new ShopifyGraphQLClient(store.shopDomain, anySession.accessToken);
+  if (store.authMethod === "CUSTOM_TOKEN") {
+    if (!store.accessToken) {
+      throw new Error(`Custom token is missing for ${store.shopDomain}`);
     }
-    console.log(`[ClientFactory] Session token expired for ${store.shopDomain}, falling back to ConnectedStore token`);
+    return new ShopifyGraphQLClient(
+      store.shopDomain,
+      decrypt(store.accessToken)
+    );
   }
 
-  // Fallback to the ConnectedStore's encrypted token
-  console.log(`[ClientFactory] Using ConnectedStore token for ${store.shopDomain} (no offline session found)`);
-  const token = decrypt(store.accessToken);
-  return new ShopifyGraphQLClient(store.shopDomain, token);
+  return new ShopifyGraphQLClient(
+    store.shopDomain,
+    await getOAuthAccessToken(store.shopDomain)
+  );
+}
+
+/** Resolve and, when needed, refresh an OAuth store's offline session. */
+export async function getOAuthAccessToken(shopDomain: string): Promise<string> {
+  // Dynamic import avoids a module-initialization cycle through afterAuth.
+  const { unauthenticated } = await import("../shopify.server");
+  const { session } = await unauthenticated.admin(shopDomain);
+  if (!session.accessToken) {
+    throw new Error(`OAuth session has no access token for ${shopDomain}`);
+  }
+  return session.accessToken;
 }
 
 /**
@@ -337,8 +362,7 @@ export async function createClientByDomain(
     throw new Error(`Store not found: ${shopDomain}`);
   }
 
-  const token = decrypt(store.accessToken);
-  return new ShopifyGraphQLClient(store.shopDomain, token);
+  return createClientForStore(store.id);
 }
 
 /**
@@ -357,17 +381,8 @@ export async function getClientsForSyncRule(syncRuleId: string): Promise<{
     throw new Error(`Sync rule not found: ${syncRuleId}`);
   }
 
-  const sourceToken = decrypt(rule.sourceStore.accessToken);
-  const destToken = decrypt(rule.destStore.accessToken);
-
   return {
-    sourceClient: new ShopifyGraphQLClient(
-      rule.sourceStore.shopDomain,
-      sourceToken
-    ),
-    destClient: new ShopifyGraphQLClient(
-      rule.destStore.shopDomain,
-      destToken
-    ),
+    sourceClient: await createClientForStore(rule.sourceStoreId),
+    destClient: await createClientForStore(rule.destStoreId),
   };
 }

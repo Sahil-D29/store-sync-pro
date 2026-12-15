@@ -1,6 +1,6 @@
 import type { SyncRule, ConnectedStore } from "@prisma/client";
 import prisma from "../db.server";
-import { createClientForStore, ShopifyGraphQLClient } from "./shopify-client.server";
+import { createClientForStore } from "./shopify-client.server";
 import { syncProduct, deleteProductOnDestination } from "./product-sync.server";
 import type { SyncRuleWithRelations } from "./product-sync.server";
 import { syncCollection, deleteCollectionOnDestination } from "./collection-sync.server";
@@ -500,23 +500,10 @@ export async function triggerManualSync(
 
   console.log(`[SyncEngine] Manual sync started for rule ${syncRuleId}, filterType=${rule.filterType}, source=${rule.sourceStore.shopDomain}, dest=${rule.destStore.shopDomain}`);
 
-  // Use the current authenticated session token directly if it matches source or dest store
-  let sourceClient: ShopifyGraphQLClient;
-  let destClient: ShopifyGraphQLClient;
-
-  if (currentSession?.accessToken && currentSession.shop === rule.sourceStore.shopDomain) {
-    console.log(`[SyncEngine] Using direct session token for source store ${currentSession.shop}`);
-    sourceClient = new ShopifyGraphQLClient(currentSession.shop, currentSession.accessToken);
-  } else {
-    sourceClient = await createClientForStore(rule.sourceStoreId);
-  }
-
-  if (currentSession?.accessToken && currentSession.shop === rule.destStore.shopDomain) {
-    console.log(`[SyncEngine] Using direct session token for dest store ${currentSession.shop}`);
-    destClient = new ShopifyGraphQLClient(currentSession.shop, currentSession.accessToken);
-  } else {
-    destClient = await createClientForStore(rule.destStoreId);
-  }
+  // Manual and background work share the refresh-aware offline token path.
+  void currentSession;
+  const sourceClient = await createClientForStore(rule.sourceStoreId);
+  const destClient = await createClientForStore(rule.destStoreId);
 
   // Resolve product list before going async
   let allProductGids: string[];

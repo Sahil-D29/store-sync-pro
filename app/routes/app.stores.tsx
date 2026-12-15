@@ -1,10 +1,14 @@
 import { useState } from "react";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "@remix-run/node";
 import { json } from "@remix-run/node";
-import { useLoaderData, useSubmit, useNavigation } from "@remix-run/react";
+import {
+  useLoaderData,
+  useNavigation,
+  useRouteError,
+  useSubmit,
+} from "@remix-run/react";
 import {
   Page,
-  Layout,
   Card,
   BlockStack,
   Text,
@@ -15,11 +19,8 @@ import {
   Modal,
   Banner,
   Box,
-  InlineGrid,
-  Divider,
 } from "@shopify/polaris";
 import { TitleBar } from "@shopify/app-bridge-react";
-import { useRouteError } from "@remix-run/react";
 import { authenticate } from "../shopify.server";
 import { withDbRetry } from "../utils/db-retry.server";
 import {
@@ -80,7 +81,6 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     case "register-base": {
       await registerBaseStore(
         session.shop,
-        session.accessToken || "",
         undefined
       );
       return json({ success: true, message: "Base store registered" });

@@ -18,6 +18,8 @@
     "shopify": "shopify",
     "prisma": "prisma",
     "graphql-codegen": "graphql-codegen",
+    "tokens:migrate:offline": "tsx scripts/migrate-expiring-offline-tokens.ts",
+    "test:token-security": "tsx scripts/offline-token-migration.test.ts && tsx scripts/shopify-ip-allowlist-logging.test.ts",
     "vite": "vite"
   },
   "type": "module",

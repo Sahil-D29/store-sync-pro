@@ -19,7 +19,7 @@ try {
     statusText: "Forbidden",
     headers: { "x-request-id": "request-403" },
   });
-  const error = createShopifyAdminHttpError(response, {
+  const error = await createShopifyAdminHttpError(response, {
     shopDomain: "example.myshopify.com",
     apiSurface: "admin_graphql",
     operation: "graphql_query",
@@ -40,7 +40,7 @@ try {
   assert.doesNotMatch(capturedLogs[0], /sensitive response body/);
   assert.doesNotMatch(capturedLogs[0], /access token/i);
 
-  const unauthorized = createShopifyAdminHttpError(
+  const unauthorized = await createShopifyAdminHttpError(
     new Response(null, {
       status: 401,
       statusText: "Unauthorized",
@@ -58,6 +58,28 @@ try {
   assert.match(unauthorized.message, /access token is invalid or expired/i);
   assert.doesNotMatch(unauthorized.message, /allowlist/i);
   assert.equal(capturedLogs.length, 1, "401 responses must not emit allowlist alerts");
+
+  const legacyTokenRejected = await createShopifyAdminHttpError(
+    new Response(
+      JSON.stringify({
+        errors:
+          "Non-expiring access tokens are no longer accepted for the Admin API. See the migration guide.",
+      }),
+      {
+        status: 403,
+        statusText: "Forbidden",
+        headers: { "x-request-id": "legacy-token-403" },
+      }
+    ),
+    {
+      shopDomain: "example.myshopify.com",
+      apiSurface: "admin_graphql",
+      operation: "graphql_query",
+    }
+  );
+  assert.match(legacyTokenRejected.message, /legacy non-expiring token/i);
+  assert.match(capturedLogs.at(-1) || "", /shopify_non_expiring_token_rejected/);
+  assert.doesNotMatch(capturedLogs.at(-1) || "", /migration guide/i);
 
   let requestCount = 0;
   globalThis.fetch = async () => {

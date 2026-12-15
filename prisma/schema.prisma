@@ -39,7 +39,9 @@ model ConnectedStore {
   // the base store's domain. Used to scope all data per merchant.
   ownerShop    String?
   shopName     String?
-  accessToken  String // encrypted with AES-256
+  // OAuth credentials live only in Session so refresh-token rotation cannot
+  // leave a stale duplicate here. Legacy CUSTOM_TOKEN stores still use this.
+  accessToken  String? // encrypted with AES-256 when authMethod=CUSTOM_TOKEN
   currencyCode String      @default("USD")
   isBaseStore  Boolean     @default(false)
   authMethod   AuthMethod  @default(OAUTH)
